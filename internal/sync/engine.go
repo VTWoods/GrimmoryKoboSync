@@ -124,8 +124,8 @@ func (e *Engine) Run(parentCtx context.Context) (Summary, error) {
 		state = State{Books: make(map[string]LocalBook)}
 	}
 
-	e.updateIndeterminate("Fetching book list from Grimmory...")
-	catalog, err := e.grimmory.FetchCatalog(syncCtx, state.SyncToken)
+	e.updateIndeterminate("Fetching OPDS catalog from Grimmory...")
+	catalog, err := e.grimmory.FetchCatalog(syncCtx)
 	if err != nil {
 		return e.handleRunError(summary, syncCtx, closeDialog, fmt.Errorf("fetch catalog: %w", err))
 	}
@@ -220,9 +220,6 @@ func (e *Engine) Run(parentCtx context.Context) (Summary, error) {
 	}
 
 	if !summary.Cancelled {
-		if catalog.NextSyncToken != "" {
-			state.SyncToken = catalog.NextSyncToken
-		}
 		state.LastSync = time.Now().UTC()
 		if err := SaveState(e.cfg.Sync.StateFile, state); err != nil {
 			e.logger.Warn("failed to save final state", "error", err)
@@ -258,14 +255,6 @@ func (e *Engine) planChanges(catalog grimmory.CatalogResult, state State) (toDow
 	seen := make(map[string]struct{}, len(catalog.Books))
 	for _, book := range catalog.Books {
 		seen[book.ID] = struct{}{}
-		if book.Removed {
-			if e.cfg.Sync.DeleteRemoved {
-				if _, exists := state.Books[book.ID]; exists {
-					toRemove = append(toRemove, book.ID)
-				}
-			}
-			continue
-		}
 
 		local, exists := state.Books[book.ID]
 		if !exists || !fileExists(local.LocalPath) || (book.Version != "" && local.Version != book.Version) {
@@ -273,7 +262,7 @@ func (e *Engine) planChanges(catalog grimmory.CatalogResult, state State) (toDow
 		}
 	}
 
-	if e.cfg.Sync.DeleteRemoved && catalog.IsFullSnapshot {
+	if e.cfg.Sync.DeleteRemoved {
 		for id := range state.Books {
 			if _, ok := seen[id]; !ok {
 				toRemove = append(toRemove, id)

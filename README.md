@@ -1,9 +1,9 @@
 # GrimmoryKoboSync
 
-A lightweight, zero-dependency Kobo e-reader synchronization client for **Grimmory** (the self-hosted digital library manager). Launched directly from **NickelMenu**, it uses **NickelDBus** over D-Bus to:
+A lightweight, zero-dependency Kobo e-reader synchronization client for **Grimmory** over **OPDS 1.2**. Launched directly from **NickelMenu**, it uses **NickelDBus** over D-Bus to:
 
 1. **Keep Wi-Fi awake** for the entire transfer (`nsForceWifi("enable")`, `wfmConnectWirelessSilently`, plus a background watchdog and automatic cleanup/restore).
-2. **Synchronize books from Grimmory** into `/mnt/onboard/Grimmory/` with FAT32-safe filenames, atomic `.part` writes, and incremental manifest tracking (`state.json`).
+2. **Synchronize books from Grimmory's OPDS feed** into `/mnt/onboard/Grimmory/` with HTTP Basic Auth, automatic pagination (`rel="next"`), optional shelf filtering, FAT32-safe filenames, atomic `.part` writes, and local manifest tracking (`state.json`).
 3. **Display native Kobo progress dialogs** with a live progress bar and a working **Cancel** button (`dlgConfirm*` + `dlgConfirmResult`).
 4. **Refresh your Kobo library** automatically when books are added, updated, or removed (`pfmRescanBooks` / `pfmRescanBooksFull`).
 
@@ -25,34 +25,23 @@ Install both mods on your Kobo before installing `GrimmoryKoboSync`:
    - `.adds/grimmory-sync/grimmory-sync`
    - `.adds/grimmory-sync/config.example.toml`
    - `.adds/nm/grimmory`
-3. Copy `.adds/grimmory-sync/config.example.toml` to `.adds/grimmory-sync/config.toml` and edit it with your Grimmory URL and token/credentials.
+3. Copy `.adds/grimmory-sync/config.example.toml` to `.adds/grimmory-sync/config.toml` and edit it with your Grimmory OPDS URL and credentials.
 4. Safely eject your Kobo. A **Sync Grimmory** entry will appear in your NickelMenu (`main` and `library` menus).
 
 ---
 
 ## Configuration
 
-`GrimmoryKoboSync` supports two Grimmory synchronization modes in `.adds/grimmory-sync/config.toml`:
-
-### Mode 1: Kobo Sync Token (Recommended)
-Uses Grimmory's built-in Kobo sync endpoint (`/api/kobo/<token>/v1/library/sync`), automatically honoring your configured Grimmory Kobo shelf and server-side `kepubify` (`.kepub.epub`) conversion:
+Edit `.adds/grimmory-sync/config.toml` with your Grimmory OPDS feed URL and credentials (make sure your Grimmory user has OPDS access enabled):
 
 ```toml
 [grimmory]
-base_url = "https://books.example.com"
-mode = "kobo"
-kobo_token = "YOUR_GRIMMORY_KOBO_SYNC_TOKEN"
-```
+opds_url = "https://books.example.com/api/v1/opds"
+username = "your-opds-username"
+password = "your-opds-password"
 
-### Mode 2: Grimmory REST API
-Uses `/api/v1/auth/login` (or `api_token`) and `/api/v1/books`, with optional shelf filtering:
-
-```toml
-[grimmory]
-base_url = "https://books.example.com"
-mode = "rest"
-username = "your-username"
-password = "your-password"
+# Optional: sync only specific shelf/library titles from the OPDS navigation tree.
+# Leave empty to sync All Books (or point opds_url directly to a shelf feed URL).
 shelves = ["Kobo"]
 ```
 
@@ -74,7 +63,7 @@ make package
 ```
 
 ### Local Dry-Run Testing
-You can test your `config.toml` against a live Grimmory server on your workstation without a Kobo by passing `-dry-run`:
+You can test your `config.toml` against a live Grimmory OPDS feed on your workstation without a Kobo by passing `-dry-run`:
 
 ```bash
 make build

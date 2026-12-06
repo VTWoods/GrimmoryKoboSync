@@ -1,58 +1,56 @@
 package grimmory
 
 import (
-	"bytes"
 	"context"
 	"crypto/tls"
-	"encoding/json"
+	"encoding/xml"
 	"fmt"
 	"io"
 	"net/http"
 	"net/url"
-	"path"
-	"strconv"
 	"strings"
 
 	"github.com/VTWoods/GrimmoryKoboSync/internal/config"
 )
 
-// RemoteBook represents a single book entry discovered on the Grimmory server.
+const (
+	opdsAcquisitionRelPrefix = "http://opds-spec.org/acquisition"
+	maxFeedPages             = 200
+	maxNavDepth              = 4
+)
+
+// RemoteBook represents a single book entry discovered in a Grimmory OPDS feed.
 type RemoteBook struct {
 	ID          string
 	Title       string
 	Author      string
-	FileName    string
 	Format      string // e.g. "kepub", "epub", "pdf", "cbz"
 	DownloadURL string
 	Version     string
-	Removed     bool
 }
 
-// CatalogResult holds the outcome of fetching books from Grimmory.
+// CatalogResult holds the full set of books discovered across the configured OPDS feed(s).
 type CatalogResult struct {
-	Books          []RemoteBook
-	NextSyncToken  string
-	IsFullSnapshot bool
+	Books []RemoteBook
 }
 
 // ProgressFunc reports bytes written and total expected bytes (-1 if unknown).
 type ProgressFunc func(written, total int64)
 
-// API abstracts Grimmory server operations for testing.
+// API abstracts Grimmory OPDS operations for testing.
 type API interface {
-	FetchCatalog(ctx context.Context, syncToken string) (CatalogResult, error)
+	FetchCatalog(ctx context.Context) (CatalogResult, error)
 	Download(ctx context.Context, book RemoteBook, dst io.Writer, onProgress ProgressFunc) (int64, error)
 }
 
-// Client talks to a self-hosted Grimmory server over HTTP(S).
+// Client fetches OPDS 1.2 Atom feeds and downloads books from Grimmory over HTTP(S).
 type Client struct {
-	cfg        config.GrimmoryConfig
+	cfg         config.GrimmoryConfig
 	preferKepub bool
-	httpClient *http.Client
-	authToken  string
+	httpClient  *http.Client
 }
 
-// NewClient constructs a Grimmory HTTP client.
+// NewClient constructs a Grimmory OPDS HTTP client.
 func NewClient(cfg config.GrimmoryConfig, preferKepub bool) *Client {
 	transport := http.DefaultTransport.(*http.Transport).Clone()
 	if cfg.InsecureSkipVerify {
@@ -62,7 +60,6 @@ func NewClient(cfg config.GrimmoryConfig, preferKepub bool) *Client {
 	return &Client{
 		cfg:         cfg,
 		preferKepub: preferKepub,
-		authToken:   cfg.APIToken,
 		httpClient: &http.Client{
 			Timeout:   cfg.HTTPTimeout(),
 			Transport: transport,
@@ -70,16 +67,104 @@ func NewClient(cfg config.GrimmoryConfig, preferKepub bool) *Client {
 	}
 }
 
-// FetchCatalog retrieves books from Grimmory using the configured mode ("kobo" or "rest").
-func (c *Client) FetchCatalog(ctx context.Context, syncToken string) (CatalogResult, error) {
-	switch c.cfg.Mode {
-	case config.ModeKobo:
-		return c.fetchKoboSync(ctx, syncToken)
-	case config.ModeREST:
-		return c.fetchRESTCatalog(ctx)
-	default:
-		return CatalogResult{}, fmt.Errorf("unsupported grimmory mode %q", c.cfg.Mode)
+// --- Atom / OPDS 1.2 XML structs ---
+
+type atomFeed struct {
+	ID      string      `xml:"id"`
+	Title   string      `xml:"title"`
+	Links   []atomLink  `xml:"link"`
+	Entries []atomEntry `xml:"entry"`
+}
+
+type atomEntry struct {
+	ID      string       `xml:"id"`
+	Title   string       `xml:"title"`
+	Updated string       `xml:"updated"`
+	Authors []atomAuthor `xml:"author"`
+	Links   []atomLink   `xml:"link"`
+}
+
+type atomAuthor struct {
+	Name string `xml:"name"`
+}
+
+type atomLink struct {
+	Rel   string `xml:"rel,attr"`
+	Href  string `xml:"href,attr"`
+	Type  string `xml:"type,attr"`
+	Title string `xml:"title,attr"`
+}
+
+// FetchCatalog crawls the configured Grimmory OPDS feed (following navigation feeds
+// when shelves are specified or when opds_url points to the root catalog, and
+// following rel="next" pagination links) to return all matching books.
+func (c *Client) FetchCatalog(ctx context.Context) (CatalogResult, error) {
+	shelfFilter := make(map[string]struct{}, len(c.cfg.Shelves))
+	for _, s := range c.cfg.Shelves {
+		if trimmed := strings.ToLower(strings.TrimSpace(s)); trimmed != "" {
+			shelfFilter[trimmed] = struct{}{}
+		}
 	}
+
+	feed, err := c.fetchFeed(ctx, c.cfg.OPDSURL)
+	if err != nil {
+		return CatalogResult{}, err
+	}
+
+	booksByID := make(map[string]RemoteBook)
+	order := make([]string, 0)
+	addBook := func(b RemoteBook) {
+		if b.ID == "" || b.DownloadURL == "" {
+			return
+		}
+		if _, exists := booksByID[b.ID]; !exists {
+			order = append(order, b.ID)
+		}
+		booksByID[b.ID] = b
+	}
+
+	// If the configured URL is already an acquisition feed, collect all its pages directly.
+	if hasAcquisitionEntries(feed) {
+		if err := c.collectAcquisitionFeed(ctx, c.cfg.OPDSURL, feed, addBook); err != nil {
+			return CatalogResult{}, err
+		}
+	} else {
+		// Navigation feed: resolve target acquisition feed URLs.
+		visited := map[string]struct{}{c.cfg.OPDSURL: {}}
+		var targetFeeds []string
+
+		if len(shelfFilter) > 0 {
+			targetFeeds, err = c.findMatchingShelfFeeds(ctx, c.cfg.OPDSURL, feed, shelfFilter, visited, 0)
+			if err != nil {
+				return CatalogResult{}, err
+			}
+			if len(targetFeeds) == 0 {
+				return CatalogResult{}, fmt.Errorf("no OPDS shelf/catalog matched configured shelves %v", c.cfg.Shelves)
+			}
+		} else {
+			catalogURL, ok := pickDefaultCatalogLink(c.cfg.OPDSURL, feed)
+			if !ok {
+				return CatalogResult{}, fmt.Errorf("OPDS navigation feed at %s contained no catalog or book entries", c.cfg.OPDSURL)
+			}
+			targetFeeds = []string{catalogURL}
+		}
+
+		for _, feedURL := range targetFeeds {
+			subFeed, err := c.fetchFeed(ctx, feedURL)
+			if err != nil {
+				return CatalogResult{}, err
+			}
+			if err := c.collectAcquisitionFeed(ctx, feedURL, subFeed, addBook); err != nil {
+				return CatalogResult{}, err
+			}
+		}
+	}
+
+	books := make([]RemoteBook, 0, len(order))
+	for _, id := range order {
+		books = append(books, booksByID[id])
+	}
+	return CatalogResult{Books: books}, nil
 }
 
 // Download streams a book from Grimmory into dst, reporting byte progress.
@@ -88,14 +173,12 @@ func (c *Client) Download(ctx context.Context, book RemoteBook, dst io.Writer, o
 		return 0, fmt.Errorf("book %q (%s) has empty download URL", book.Title, book.ID)
 	}
 
-	dlURL := c.normalizeDownloadURL(book.DownloadURL)
+	dlURL := c.fixScheme(book.DownloadURL)
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, dlURL, nil)
 	if err != nil {
 		return 0, fmt.Errorf("create download request: %w", err)
 	}
-	if c.cfg.Mode == config.ModeREST && c.authToken != "" {
-		req.Header.Set("Authorization", "Bearer "+c.authToken)
-	}
+	c.applyAuth(req)
 
 	resp, err := c.httpClient.Do(req)
 	if err != nil {
@@ -136,8 +219,285 @@ func (c *Client) Download(ctx context.Context, book RemoteBook, dst io.Writer, o
 	return written, nil
 }
 
-func (c *Client) normalizeDownloadURL(raw string) string {
-	base, err := url.Parse(c.cfg.BaseURL)
+func (c *Client) fetchFeed(ctx context.Context, feedURL string) (*atomFeed, error) {
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, c.fixScheme(feedURL), nil)
+	if err != nil {
+		return nil, fmt.Errorf("create OPDS request: %w", err)
+	}
+	req.Header.Set("Accept", "application/atom+xml, application/xml, text/xml;q=0.9, */*;q=0.8")
+	c.applyAuth(req)
+
+	resp, err := c.httpClient.Do(req)
+	if err != nil {
+		return nil, fmt.Errorf("fetch OPDS feed %s: %w", feedURL, err)
+	}
+	defer resp.Body.Close()
+
+	body, err := io.ReadAll(resp.Body)
+	if err != nil {
+		return nil, fmt.Errorf("read OPDS feed %s: %w", feedURL, err)
+	}
+	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
+		return nil, fmt.Errorf("OPDS feed %s returned HTTP %d: %s", feedURL, resp.StatusCode, strings.TrimSpace(string(body)))
+	}
+
+	var feed atomFeed
+	if err := xml.Unmarshal(body, &feed); err != nil {
+		return nil, fmt.Errorf("parse OPDS XML from %s: %w", feedURL, err)
+	}
+	return &feed, nil
+}
+
+func (c *Client) collectAcquisitionFeed(ctx context.Context, startURL string, firstFeed *atomFeed, addBook func(RemoteBook)) error {
+	currURL := startURL
+	currFeed := firstFeed
+	visitedPages := map[string]struct{}{currURL: {}}
+
+	for page := 0; page < maxFeedPages; page++ {
+		for _, entry := range currFeed.Entries {
+			if book, ok := c.entryToBook(currURL, entry); ok {
+				addBook(book)
+			}
+		}
+
+		nextHref, ok := findNextLink(currFeed.Links)
+		if !ok {
+			break
+		}
+		nextURL := c.resolveURL(currURL, nextHref)
+		if _, seen := visitedPages[nextURL]; seen {
+			break
+		}
+		visitedPages[nextURL] = struct{}{}
+
+		nextFeed, err := c.fetchFeed(ctx, nextURL)
+		if err != nil {
+			return err
+		}
+		currURL = nextURL
+		currFeed = nextFeed
+	}
+	return nil
+}
+
+func (c *Client) findMatchingShelfFeeds(
+	ctx context.Context,
+	currURL string,
+	feed *atomFeed,
+	shelfFilter map[string]struct{},
+	visited map[string]struct{},
+	depth int,
+) ([]string, error) {
+	if depth > maxNavDepth {
+		return nil, nil
+	}
+
+	var matched []string
+	var subNav []string
+
+	for _, entry := range feed.Entries {
+		href, isNav := entryNavigationLink(entry)
+		if !isNav {
+			continue
+		}
+		resolved := c.resolveURL(currURL, href)
+		titleLower := strings.ToLower(strings.TrimSpace(entry.Title))
+
+		if _, ok := shelfFilter[titleLower]; ok {
+			matched = append(matched, resolved)
+			continue
+		}
+
+		// Follow likely container navigation entries (Shelves, Magic Shelves, Libraries, etc.).
+		if depth < maxNavDepth && isContainerNavEntry(titleLower, entry) {
+			if _, seen := visited[resolved]; !seen {
+				visited[resolved] = struct{}{}
+				subNav = append(subNav, resolved)
+			}
+		}
+	}
+
+	for _, navURL := range subNav {
+		subFeed, err := c.fetchFeed(ctx, navURL)
+		if err != nil {
+			return nil, err
+		}
+		if hasAcquisitionEntries(subFeed) {
+			continue
+		}
+		subMatched, err := c.findMatchingShelfFeeds(ctx, navURL, subFeed, shelfFilter, visited, depth+1)
+		if err != nil {
+			return nil, err
+		}
+		matched = append(matched, subMatched...)
+	}
+
+	return matched, nil
+}
+
+func (c *Client) entryToBook(feedURL string, entry atomEntry) (RemoteBook, bool) {
+	dlHref, format := c.pickAcquisitionLink(entry.Links)
+	if dlHref == "" {
+		return RemoteBook{}, false
+	}
+
+	id := strings.TrimSpace(entry.ID)
+	if id == "" {
+		id = dlHref
+	}
+
+	author := ""
+	if len(entry.Authors) > 0 {
+		author = strings.TrimSpace(entry.Authors[0].Name)
+	}
+
+	return RemoteBook{
+		ID:          id,
+		Title:       strings.TrimSpace(entry.Title),
+		Author:      author,
+		Format:      format,
+		DownloadURL: c.resolveURL(feedURL, dlHref),
+		Version:     strings.TrimSpace(entry.Updated),
+	}, true
+}
+
+func (c *Client) pickAcquisitionLink(links []atomLink) (href string, format string) {
+	var candidates []atomLink
+	for _, l := range links {
+		if l.Href != "" && strings.HasPrefix(strings.ToLower(strings.TrimSpace(l.Rel)), opdsAcquisitionRelPrefix) {
+			candidates = append(candidates, l)
+		}
+	}
+	if len(candidates) == 0 {
+		return "", ""
+	}
+
+	if c.preferKepub {
+		for _, l := range candidates {
+			if isKepubLink(l) {
+				return l.Href, "kepub"
+			}
+		}
+	}
+	for _, l := range candidates {
+		if strings.Contains(strings.ToLower(l.Type), "epub") || strings.HasSuffix(strings.ToLower(l.Href), ".epub") {
+			if isKepubLink(l) {
+				return l.Href, "kepub"
+			}
+			return l.Href, "epub"
+		}
+	}
+	first := candidates[0]
+	return first.Href, normalizeFormat(first.Type, first.Href)
+}
+
+func isKepubLink(l atomLink) bool {
+	lowerType := strings.ToLower(l.Type)
+	lowerHref := strings.ToLower(l.Href)
+	return strings.Contains(lowerType, "kepub") || strings.HasSuffix(lowerHref, ".kepub.epub")
+}
+
+func hasAcquisitionEntries(feed *atomFeed) bool {
+	for _, e := range feed.Entries {
+		for _, l := range e.Links {
+			if l.Href != "" && strings.HasPrefix(strings.ToLower(strings.TrimSpace(l.Rel)), opdsAcquisitionRelPrefix) {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+func entryNavigationLink(entry atomEntry) (string, bool) {
+	for _, l := range entry.Links {
+		if l.Href == "" {
+			continue
+		}
+		rel := strings.ToLower(strings.TrimSpace(l.Rel))
+		typ := strings.ToLower(strings.TrimSpace(l.Type))
+		if strings.HasPrefix(rel, opdsAcquisitionRelPrefix) {
+			return "", false
+		}
+		if strings.Contains(typ, "application/atom+xml") || rel == "subsection" {
+			return l.Href, true
+		}
+	}
+	return "", false
+}
+
+func isContainerNavEntry(titleLower string, entry atomEntry) bool {
+	for _, l := range entry.Links {
+		if strings.Contains(strings.ToLower(l.Type), "kind=navigation") {
+			return true
+		}
+	}
+	return strings.Contains(titleLower, "shelf") ||
+		strings.Contains(titleLower, "shelves") ||
+		strings.Contains(titleLower, "librar") ||
+		strings.Contains(titleLower, "collection")
+}
+
+func pickDefaultCatalogLink(baseURL string, feed *atomFeed) (string, bool) {
+	var fallback string
+	for _, e := range feed.Entries {
+		href, ok := entryNavigationLink(e)
+		if !ok {
+			continue
+		}
+		resolved := resolveRawURL(baseURL, href)
+		titleLower := strings.ToLower(strings.TrimSpace(e.Title))
+		hrefLower := strings.ToLower(href)
+		if strings.Contains(titleLower, "all books") || strings.Contains(titleLower, "catalog") || strings.Contains(hrefLower, "catalog") {
+			return resolved, true
+		}
+		if fallback == "" {
+			for _, l := range e.Links {
+				if strings.Contains(strings.ToLower(l.Type), "kind=acquisition") {
+					fallback = resolved
+					break
+				}
+			}
+		}
+	}
+	if fallback != "" {
+		return fallback, true
+	}
+	return "", false
+}
+
+func findNextLink(links []atomLink) (string, bool) {
+	for _, l := range links {
+		if strings.EqualFold(strings.TrimSpace(l.Rel), "next") && strings.TrimSpace(l.Href) != "" {
+			return strings.TrimSpace(l.Href), true
+		}
+	}
+	return "", false
+}
+
+func (c *Client) applyAuth(req *http.Request) {
+	if c.cfg.Username != "" {
+		req.SetBasicAuth(c.cfg.Username, c.cfg.Password)
+	}
+}
+
+func (c *Client) resolveURL(base, href string) string {
+	return c.fixScheme(resolveRawURL(base, href))
+}
+
+func resolveRawURL(base, href string) string {
+	b, err := url.Parse(base)
+	if err != nil {
+		return href
+	}
+	u, err := url.Parse(strings.TrimSpace(href))
+	if err != nil {
+		return href
+	}
+	return b.ResolveReference(u).String()
+}
+
+func (c *Client) fixScheme(raw string) string {
+	base, err := url.Parse(c.cfg.OPDSURL)
 	if err != nil {
 		return raw
 	}
@@ -145,411 +505,26 @@ func (c *Client) normalizeDownloadURL(raw string) string {
 	if err != nil {
 		return raw
 	}
-	if !u.IsAbs() {
-		return base.ResolveReference(u).String()
-	}
-	// Fix common reverse-proxy misconfiguration where server emits http:// links behind https://.
+	// Fix reverse-proxy setups where the OPDS server emits http:// links behind https://.
 	if base.Scheme == "https" && u.Scheme == "http" && strings.EqualFold(u.Hostname(), base.Hostname()) {
 		u.Scheme = "https"
 	}
 	return u.String()
 }
 
-// --- Kobo Sync Mode (/api/kobo/{token}/v1/library/sync) ---
-
-type koboSyncItem struct {
-	NewEntitlement     *koboEntitlementEnvelope `json:"NewEntitlement"`
-	ChangedEntitlement *koboEntitlementEnvelope `json:"ChangedEntitlement"`
-}
-
-type koboEntitlementEnvelope struct {
-	BookEntitlement koboBookEntitlement `json:"BookEntitlement"`
-	BookMetadata    koboBookMetadata    `json:"BookMetadata"`
-}
-
-type koboBookEntitlement struct {
-	ID           string `json:"Id"`
-	Status       string `json:"Status"`
-	IsRemoved    bool   `json:"IsRemoved"`
-	LastModified string `json:"LastModified"`
-}
-
-type koboBookMetadata struct {
-	EntitlementID    string            `json:"EntitlementId"`
-	RevisionID       string            `json:"RevisionId"`
-	Title            string            `json:"Title"`
-	ContributorRoles []koboContributor `json:"ContributorRoles"`
-	Contributors     []string          `json:"Contributors"`
-	DownloadUrls     []koboDownloadURL `json:"DownloadUrls"`
-}
-
-type koboContributor struct {
-	Name string `json:"Name"`
-}
-
-type koboDownloadURL struct {
-	Format string `json:"Format"`
-	URL    string `json:"Url"`
-	Size   int64  `json:"Size"`
-}
-
-func (c *Client) fetchKoboSync(ctx context.Context, initialToken string) (CatalogResult, error) {
-	endpoint := fmt.Sprintf("%s/api/kobo/%s/v1/library/sync", c.cfg.BaseURL, url.PathEscape(c.cfg.KoboToken))
-	token := initialToken
-
-	byID := make(map[string]RemoteBook)
-	order := make([]string, 0)
-
-	const maxPages = 50
-	for page := 0; page < maxPages; page++ {
-		req, err := http.NewRequestWithContext(ctx, http.MethodGet, endpoint, nil)
-		if err != nil {
-			return CatalogResult{}, fmt.Errorf("create kobo sync request: %w", err)
-		}
-		if token != "" {
-			req.Header.Set("x-kobo-synctoken", token)
-		}
-
-		resp, err := c.httpClient.Do(req)
-		if err != nil {
-			return CatalogResult{}, fmt.Errorf("kobo sync request: %w", err)
-		}
-		body, readErr := io.ReadAll(resp.Body)
-		resp.Body.Close()
-		if readErr != nil {
-			return CatalogResult{}, fmt.Errorf("read kobo sync response: %w", readErr)
-		}
-		if resp.StatusCode < 200 || resp.StatusCode >= 300 {
-			return CatalogResult{}, fmt.Errorf("kobo sync failed with HTTP %d: %s", resp.StatusCode, strings.TrimSpace(string(body)))
-		}
-
-		var items []koboSyncItem
-		if err := json.Unmarshal(body, &items); err != nil {
-			return CatalogResult{}, fmt.Errorf("decode kobo sync response: %w", err)
-		}
-
-		for _, item := range items {
-			env := item.NewEntitlement
-			if env == nil {
-				env = item.ChangedEntitlement
-			}
-			if env == nil {
-				continue
-			}
-
-			book, ok := c.convertKoboEntitlement(env)
-			if !ok {
-				continue
-			}
-			if _, exists := byID[book.ID]; !exists {
-				order = append(order, book.ID)
-			}
-			byID[book.ID] = book
-		}
-
-		if next := strings.TrimSpace(resp.Header.Get("x-kobo-synctoken")); next != "" {
-			token = next
-		}
-		if !strings.EqualFold(strings.TrimSpace(resp.Header.Get("x-kobo-sync")), "continue") {
-			break
-		}
-	}
-
-	books := make([]RemoteBook, 0, len(order))
-	for _, id := range order {
-		books = append(books, byID[id])
-	}
-
-	return CatalogResult{
-		Books:          books,
-		NextSyncToken:  token,
-		IsFullSnapshot: initialToken == "",
-	}, nil
-}
-
-func (c *Client) convertKoboEntitlement(env *koboEntitlementEnvelope) (RemoteBook, bool) {
-	id := strings.TrimSpace(env.BookEntitlement.ID)
-	if id == "" {
-		id = strings.TrimSpace(env.BookMetadata.EntitlementID)
-	}
-	if id == "" {
-		return RemoteBook{}, false
-	}
-
-	removed := env.BookEntitlement.IsRemoved || strings.EqualFold(env.BookEntitlement.Status, "Archived")
-
-	author := ""
-	if len(env.BookMetadata.ContributorRoles) > 0 {
-		author = strings.TrimSpace(env.BookMetadata.ContributorRoles[0].Name)
-	} else if len(env.BookMetadata.Contributors) > 0 {
-		author = strings.TrimSpace(env.BookMetadata.Contributors[0])
-	}
-
-	dlURL, format := c.pickDownloadURL(env.BookMetadata.DownloadUrls)
-	if !removed && dlURL == "" {
-		return RemoteBook{}, false
-	}
-
-	version := strings.TrimSpace(env.BookEntitlement.LastModified)
-	if version == "" {
-		version = strings.TrimSpace(env.BookMetadata.RevisionID)
-	}
-
-	return RemoteBook{
-		ID:          id,
-		Title:       strings.TrimSpace(env.BookMetadata.Title),
-		Author:      author,
-		Format:      format,
-		DownloadURL: dlURL,
-		Version:     version,
-		Removed:     removed,
-	}, true
-}
-
-func (c *Client) pickDownloadURL(urls []koboDownloadURL) (string, string) {
-	if len(urls) == 0 {
-		return "", ""
-	}
-	if c.preferKepub {
-		for _, u := range urls {
-			f := strings.ToUpper(strings.TrimSpace(u.Format))
-			if (strings.Contains(f, "KEPUB") || f == "EPUB3") && u.URL != "" {
-				return u.URL, "kepub"
-			}
-		}
-	}
-	for _, u := range urls {
-		f := strings.ToUpper(strings.TrimSpace(u.Format))
-		if strings.Contains(f, "EPUB") && u.URL != "" {
-			if strings.Contains(f, "KEPUB") {
-				return u.URL, "kepub"
-			}
-			return u.URL, "epub"
-		}
-	}
-	first := urls[0]
-	return first.URL, normalizeFormat(first.Format, first.URL)
-}
-
-// --- REST API Mode (/api/v1/) ---
-
-type restLoginRequest struct {
-	Username string `json:"username"`
-	Password string `json:"password"`
-}
-
-type restLoginResponse struct {
-	Token       string `json:"token"`
-	AccessToken string `json:"accessToken"`
-}
-
-type restShelf struct {
-	ID   json.RawMessage `json:"id"`
-	Name string          `json:"name"`
-}
-
-type restBook struct {
-	ID       json.RawMessage `json:"id"`
-	BookType string          `json:"bookType"`
-	FileName string          `json:"fileName"`
-	FileSize int64           `json:"fileSizeKb"`
-	AddedOn  string          `json:"addedOn"`
-	Metadata struct {
-		Title   string   `json:"title"`
-		Authors []string `json:"authors"`
-	} `json:"metadata"`
-	Title   string   `json:"title"`
-	Authors []string `json:"authors"`
-	Shelves []struct {
-		ID   json.RawMessage `json:"id"`
-		Name string          `json:"name"`
-	} `json:"shelves"`
-}
-
-func (c *Client) fetchRESTCatalog(ctx context.Context) (CatalogResult, error) {
-	if err := c.ensureRESTAuth(ctx); err != nil {
-		return CatalogResult{}, err
-	}
-
-	rawBooks, err := c.getRESTBooks(ctx, c.cfg.BaseURL+"/api/v1/books")
-	if err != nil {
-		return CatalogResult{}, err
-	}
-
-	shelfFilter := make(map[string]struct{}, len(c.cfg.Shelves))
-	for _, s := range c.cfg.Shelves {
-		if trimmed := strings.ToLower(strings.TrimSpace(s)); trimmed != "" {
-			shelfFilter[trimmed] = struct{}{}
-		}
-	}
-
-	var books []RemoteBook
-	for _, rb := range rawBooks {
-		if len(shelfFilter) > 0 && !bookMatchesShelves(rb, shelfFilter) {
-			continue
-		}
-		id := rawIDToString(rb.ID)
-		if id == "" {
-			continue
-		}
-
-		title := strings.TrimSpace(rb.Metadata.Title)
-		if title == "" {
-			title = strings.TrimSpace(rb.Title)
-		}
-		if title == "" {
-			title = strings.TrimSuffix(rb.FileName, path.Ext(rb.FileName))
-		}
-
-		author := ""
-		if len(rb.Metadata.Authors) > 0 {
-			author = strings.TrimSpace(rb.Metadata.Authors[0])
-		} else if len(rb.Authors) > 0 {
-			author = strings.TrimSpace(rb.Authors[0])
-		}
-
-		format := normalizeFormat(rb.BookType, rb.FileName)
-		version := fmt.Sprintf("%s:%d", rb.AddedOn, rb.FileSize)
-
-		books = append(books, RemoteBook{
-			ID:          id,
-			Title:       title,
-			Author:      author,
-			FileName:    rb.FileName,
-			Format:      format,
-			DownloadURL: fmt.Sprintf("%s/api/v1/books/%s/download", c.cfg.BaseURL, url.PathEscape(id)),
-			Version:     version,
-		})
-	}
-
-	return CatalogResult{
-		Books:          books,
-		IsFullSnapshot: true,
-	}, nil
-}
-
-func (c *Client) ensureRESTAuth(ctx context.Context) error {
-	if c.authToken != "" {
-		return nil
-	}
-	payload, err := json.Marshal(restLoginRequest{
-		Username: c.cfg.Username,
-		Password: c.cfg.Password,
-	})
-	if err != nil {
-		return err
-	}
-
-	req, err := http.NewRequestWithContext(ctx, http.MethodPost, c.cfg.BaseURL+"/api/v1/auth/login", bytes.NewReader(payload))
-	if err != nil {
-		return fmt.Errorf("create login request: %w", err)
-	}
-	req.Header.Set("Content-Type", "application/json")
-
-	resp, err := c.httpClient.Do(req)
-	if err != nil {
-		return fmt.Errorf("login to Grimmory: %w", err)
-	}
-	defer resp.Body.Close()
-
-	body, err := io.ReadAll(resp.Body)
-	if err != nil {
-		return fmt.Errorf("read login response: %w", err)
-	}
-	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
-		return fmt.Errorf("Grimmory login failed (HTTP %d): %s", resp.StatusCode, strings.TrimSpace(string(body)))
-	}
-
-	var lr restLoginResponse
-	if err := json.Unmarshal(body, &lr); err != nil {
-		return fmt.Errorf("decode login response: %w", err)
-	}
-	token := strings.TrimSpace(lr.Token)
-	if token == "" {
-		token = strings.TrimSpace(lr.AccessToken)
-	}
-	if token == "" {
-		return fmt.Errorf("Grimmory login response did not contain a bearer token")
-	}
-	c.authToken = token
-	return nil
-}
-
-func (c *Client) getRESTBooks(ctx context.Context, endpoint string) ([]restBook, error) {
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet, endpoint, nil)
-	if err != nil {
-		return nil, fmt.Errorf("create books request: %w", err)
-	}
-	req.Header.Set("Authorization", "Bearer "+c.authToken)
-
-	resp, err := c.httpClient.Do(req)
-	if err != nil {
-		return nil, fmt.Errorf("fetch books: %w", err)
-	}
-	defer resp.Body.Close()
-
-	body, err := io.ReadAll(resp.Body)
-	if err != nil {
-		return nil, fmt.Errorf("read books response: %w", err)
-	}
-	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
-		return nil, fmt.Errorf("fetch books failed (HTTP %d): %s", resp.StatusCode, strings.TrimSpace(string(body)))
-	}
-
-	trimmed := bytes.TrimSpace(body)
-	if len(trimmed) == 0 {
-		return nil, nil
-	}
-	if trimmed[0] == '[' {
-		var list []restBook
-		if err := json.Unmarshal(trimmed, &list); err != nil {
-			return nil, fmt.Errorf("decode books array: %w", err)
-		}
-		return list, nil
-	}
-
-	var page struct {
-		Content []restBook `json:"content"`
-	}
-	if err := json.Unmarshal(trimmed, &page); err != nil {
-		return nil, fmt.Errorf("decode paged books: %w", err)
-	}
-	return page.Content, nil
-}
-
-func bookMatchesShelves(b restBook, filter map[string]struct{}) bool {
-	for _, s := range b.Shelves {
-		if _, ok := filter[strings.ToLower(strings.TrimSpace(s.Name))]; ok {
-			return true
-		}
-	}
-	return false
-}
-
-func rawIDToString(raw json.RawMessage) string {
-	s := strings.TrimSpace(string(raw))
-	if s == "" || s == "null" {
-		return ""
-	}
-	if unq, err := strconv.Unquote(s); err == nil {
-		return strings.TrimSpace(unq)
-	}
-	return s
-}
-
-func normalizeFormat(formatHint, fileOrURL string) string {
-	hint := strings.ToLower(strings.TrimSpace(formatHint))
-	lowerName := strings.ToLower(fileOrURL)
+func normalizeFormat(mimeType, href string) string {
+	mt := strings.ToLower(strings.TrimSpace(mimeType))
+	lh := strings.ToLower(href)
 	switch {
-	case strings.Contains(hint, "kepub") || strings.HasSuffix(lowerName, ".kepub.epub"):
+	case strings.Contains(mt, "kepub") || strings.HasSuffix(lh, ".kepub.epub"):
 		return "kepub"
-	case strings.Contains(hint, "epub") || strings.HasSuffix(lowerName, ".epub"):
+	case strings.Contains(mt, "epub") || strings.HasSuffix(lh, ".epub"):
 		return "epub"
-	case strings.Contains(hint, "pdf") || strings.HasSuffix(lowerName, ".pdf"):
+	case strings.Contains(mt, "pdf") || strings.HasSuffix(lh, ".pdf"):
 		return "pdf"
-	case strings.Contains(hint, "cbz") || strings.HasSuffix(lowerName, ".cbz"):
+	case strings.Contains(mt, "cbz") || strings.Contains(mt, "comicbook+zip") || strings.HasSuffix(lh, ".cbz"):
 		return "cbz"
-	case strings.Contains(hint, "cbr") || strings.HasSuffix(lowerName, ".cbr"):
+	case strings.Contains(mt, "cbr") || strings.Contains(mt, "comicbook-rar") || strings.HasSuffix(lh, ".cbr"):
 		return "cbr"
 	default:
 		return "epub"

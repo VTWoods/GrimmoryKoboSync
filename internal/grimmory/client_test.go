@@ -3,7 +3,6 @@ package grimmory
 import (
 	"bytes"
 	"context"
-	"encoding/json"
 	"net/http"
 	"net/http/httptest"
 	"testing"
@@ -11,51 +10,47 @@ import (
 	"github.com/VTWoods/GrimmoryKoboSync/internal/config"
 )
 
-func TestFetchKoboSyncPaginationAndDownload(t *testing.T) {
-	var srv *httptest.Server
-	srv = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		switch r.URL.Path {
-		case "/api/kobo/tok123/v1/library/sync":
-			if r.Header.Get("x-kobo-synctoken") == "" {
-				w.Header().Set("x-kobo-sync", "continue")
-				w.Header().Set("x-kobo-synctoken", "page-2")
-				_ = json.NewEncoder(w).Encode([]map[string]any{
-					{
-						"NewEntitlement": map[string]any{
-							"BookEntitlement": map[string]any{
-								"Id":           "book-1",
-								"Status":       "Active",
-								"LastModified": "2026-01-01T00:00:00Z",
-							},
-							"BookMetadata": map[string]any{
-								"Title":            "Dune",
-								"ContributorRoles": []map[string]string{{"Name": "Frank Herbert"}},
-								"DownloadUrls": []map[string]any{
-									{"Format": "EPUB", "Url": srv.URL + "/dl/1.epub"},
-									{"Format": "KEPUB", "Url": srv.URL + "/dl/1.kepub"},
-								},
-							},
-						},
-					},
-				})
-				return
-			}
-			w.Header().Set("x-kobo-synctoken", "final-token")
-			_ = json.NewEncoder(w).Encode([]map[string]any{
-				{
-					"ChangedEntitlement": map[string]any{
-						"BookEntitlement": map[string]any{
-							"Id":        "book-2",
-							"IsRemoved": true,
-						},
-						"BookMetadata": map[string]any{
-							"Title": "Removed Book",
-						},
-					},
-				},
-			})
-		case "/dl/1.kepub":
-			_, _ = w.Write([]byte("KEPUB-CONTENT"))
+func TestOPDSDirectFeedPaginationBasicAuthAndDownload(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		user, pass, ok := r.BasicAuth()
+		if !ok || user != "reader" || pass != "secret" {
+			http.Error(w, "unauthorized", http.StatusUnauthorized)
+			return
+		}
+
+		switch r.URL.RequestURI() {
+		case "/api/v1/opds/catalog":
+			w.Header().Set("Content-Type", "application/atom+xml")
+			_, _ = w.Write([]byte(`<?xml version="1.0" encoding="UTF-8"?>
+<feed xmlns="http://www.w3.org/2005/Atom">
+  <id>urn:grimmory:catalog</id>
+  <title>All Books</title>
+  <link rel="next" href="/api/v1/opds/catalog?page=2" type="application/atom+xml;profile=opds-catalog;kind=acquisition"/>
+  <entry>
+    <id>urn:grimmory:book:1</id>
+    <title>Dune</title>
+    <updated>2026-01-01T00:00:00Z</updated>
+    <author><name>Frank Herbert</name></author>
+    <link rel="http://opds-spec.org/acquisition" href="/api/v1/opds/1/download.epub" type="application/epub+zip"/>
+    <link rel="http://opds-spec.org/acquisition" href="/api/v1/opds/1/download.kepub.epub" type="application/epub+zip"/>
+  </entry>
+</feed>`))
+		case "/api/v1/opds/catalog?page=2":
+			w.Header().Set("Content-Type", "application/atom+xml")
+			_, _ = w.Write([]byte(`<?xml version="1.0" encoding="UTF-8"?>
+<feed xmlns="http://www.w3.org/2005/Atom">
+  <id>urn:grimmory:catalog:2</id>
+  <title>All Books</title>
+  <entry>
+    <id>urn:grimmory:book:2</id>
+    <title>Project Hail Mary</title>
+    <updated>2026-02-01T00:00:00Z</updated>
+    <author><name>Andy Weir</name></author>
+    <link rel="http://opds-spec.org/acquisition" href="/api/v1/opds/2/download" type="application/epub+zip"/>
+  </entry>
+</feed>`))
+		case "/api/v1/opds/1/download.kepub.epub":
+			_, _ = w.Write([]byte("DUNE-KEPUB"))
 		default:
 			http.NotFound(w, r)
 		}
@@ -63,27 +58,24 @@ func TestFetchKoboSyncPaginationAndDownload(t *testing.T) {
 	defer srv.Close()
 
 	client := NewClient(config.GrimmoryConfig{
-		BaseURL:            srv.URL,
-		Mode:               config.ModeKobo,
-		KoboToken:          "tok123",
+		OPDSURL:            srv.URL + "/api/v1/opds/catalog",
+		Username:           "reader",
+		Password:           "secret",
 		HTTPTimeoutSeconds: 10,
 	}, true)
 
-	res, err := client.FetchCatalog(context.Background(), "")
+	res, err := client.FetchCatalog(context.Background())
 	if err != nil {
 		t.Fatalf("FetchCatalog error: %v", err)
-	}
-	if res.NextSyncToken != "final-token" {
-		t.Errorf("NextSyncToken = %q, want %q", res.NextSyncToken, "final-token")
 	}
 	if len(res.Books) != 2 {
 		t.Fatalf("len(Books) = %d, want 2", len(res.Books))
 	}
-	if res.Books[0].Format != "kepub" {
-		t.Errorf("Book[0].Format = %q, want kepub", res.Books[0].Format)
+	if res.Books[0].Format != "kepub" || res.Books[0].Author != "Frank Herbert" {
+		t.Errorf("unexpected book[0]: %+v", res.Books[0])
 	}
-	if !res.Books[1].Removed {
-		t.Errorf("Book[1].Removed = false, want true")
+	if res.Books[1].Format != "epub" || res.Books[1].Title != "Project Hail Mary" {
+		t.Errorf("unexpected book[1]: %+v", res.Books[1])
 	}
 
 	var buf bytes.Buffer
@@ -91,44 +83,60 @@ func TestFetchKoboSyncPaginationAndDownload(t *testing.T) {
 	if err != nil {
 		t.Fatalf("Download error: %v", err)
 	}
-	if n != int64(len("KEPUB-CONTENT")) || buf.String() != "KEPUB-CONTENT" {
-		t.Errorf("downloaded = %q (%d), want KEPUB-CONTENT", buf.String(), n)
+	if n != int64(len("DUNE-KEPUB")) || buf.String() != "DUNE-KEPUB" {
+		t.Errorf("downloaded = %q (%d), want DUNE-KEPUB", buf.String(), n)
 	}
 }
 
-func TestFetchRESTModeWithLoginAndShelfFilter(t *testing.T) {
+func TestOPDSNavigationShelfFilter(t *testing.T) {
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		switch r.URL.Path {
-		case "/api/v1/auth/login":
-			_ = json.NewEncoder(w).Encode(map[string]string{"token": "jwt-xyz"})
-		case "/api/v1/books":
-			if r.Header.Get("Authorization") != "Bearer jwt-xyz" {
-				http.Error(w, "unauthorized", http.StatusUnauthorized)
-				return
-			}
-			_ = json.NewEncoder(w).Encode([]map[string]any{
-				{
-					"id":       42,
-					"bookType": "EPUB",
-					"fileName": "hail-mary.epub",
-					"fileSizeKb": 1200,
-					"metadata": map[string]any{
-						"title":   "Project Hail Mary",
-						"authors": []string{"Andy Weir"},
-					},
-					"shelves": []map[string]any{{"id": 1, "name": "Kobo"}},
-				},
-				{
-					"id":       99,
-					"bookType": "PDF",
-					"fileName": "manual.pdf",
-					"metadata": map[string]any{
-						"title":   "Manual",
-						"authors": []string{"Someone"},
-					},
-					"shelves": []map[string]any{{"id": 2, "name": "Archive"}},
-				},
-			})
+		w.Header().Set("Content-Type", "application/atom+xml")
+		switch r.URL.RequestURI() {
+		case "/api/v1/opds":
+			_, _ = w.Write([]byte(`<?xml version="1.0" encoding="UTF-8"?>
+<feed xmlns="http://www.w3.org/2005/Atom">
+  <id>urn:grimmory:root</id>
+  <title>Grimmory OPDS</title>
+  <entry>
+    <id>urn:grimmory:all</id>
+    <title>All Books</title>
+    <link rel="subsection" href="/api/v1/opds/catalog" type="application/atom+xml;profile=opds-catalog;kind=acquisition"/>
+  </entry>
+  <entry>
+    <id>urn:grimmory:shelves</id>
+    <title>Shelves</title>
+    <link rel="subsection" href="/api/v1/opds/shelves" type="application/atom+xml;profile=opds-catalog;kind=navigation"/>
+  </entry>
+</feed>`))
+		case "/api/v1/opds/shelves":
+			_, _ = w.Write([]byte(`<?xml version="1.0" encoding="UTF-8"?>
+<feed xmlns="http://www.w3.org/2005/Atom">
+  <id>urn:grimmory:shelves</id>
+  <title>Shelves</title>
+  <entry>
+    <id>urn:grimmory:shelf:kobo</id>
+    <title>Kobo</title>
+    <link rel="subsection" href="/api/v1/opds/catalog?shelfId=7" type="application/atom+xml;profile=opds-catalog;kind=acquisition"/>
+  </entry>
+  <entry>
+    <id>urn:grimmory:shelf:archive</id>
+    <title>Archive</title>
+    <link rel="subsection" href="/api/v1/opds/catalog?shelfId=8" type="application/atom+xml;profile=opds-catalog;kind=acquisition"/>
+  </entry>
+</feed>`))
+		case "/api/v1/opds/catalog?shelfId=7":
+			_, _ = w.Write([]byte(`<?xml version="1.0" encoding="UTF-8"?>
+<feed xmlns="http://www.w3.org/2005/Atom">
+  <id>urn:grimmory:shelf:7</id>
+  <title>Kobo</title>
+  <entry>
+    <id>urn:grimmory:book:42</id>
+    <title>The Hobbit</title>
+    <updated>2026-03-01T00:00:00Z</updated>
+    <author><name>J.R.R. Tolkien</name></author>
+    <link rel="http://opds-spec.org/acquisition" href="/api/v1/opds/42/download" type="application/epub+zip"/>
+  </entry>
+</feed>`))
 		default:
 			http.NotFound(w, r)
 		}
@@ -136,22 +144,16 @@ func TestFetchRESTModeWithLoginAndShelfFilter(t *testing.T) {
 	defer srv.Close()
 
 	client := NewClient(config.GrimmoryConfig{
-		BaseURL:            srv.URL,
-		Mode:               config.ModeREST,
-		Username:           "user",
-		Password:           "pass",
+		OPDSURL:            srv.URL + "/api/v1/opds",
 		Shelves:            []string{"kobo"},
 		HTTPTimeoutSeconds: 10,
 	}, true)
 
-	res, err := client.FetchCatalog(context.Background(), "")
+	res, err := client.FetchCatalog(context.Background())
 	if err != nil {
 		t.Fatalf("FetchCatalog error: %v", err)
 	}
-	if len(res.Books) != 1 {
-		t.Fatalf("len(Books) = %d, want 1", len(res.Books))
-	}
-	if res.Books[0].ID != "42" || res.Books[0].Title != "Project Hail Mary" || res.Books[0].Author != "Andy Weir" {
-		t.Errorf("unexpected book: %+v", res.Books[0])
+	if len(res.Books) != 1 || res.Books[0].Title != "The Hobbit" {
+		t.Fatalf("unexpected shelf books: %+v", res.Books)
 	}
 }
