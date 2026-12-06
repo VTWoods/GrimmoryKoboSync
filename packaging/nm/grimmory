@@ -1,0 +1,2 @@
+menu_item : main    : Sync Grimmory : cmd_spawn : quiet:/mnt/onboard/.adds/grimmory-sync/grimmory-sync
+menu_item : library : Sync Grimmory : cmd_spawn : quiet:/mnt/onboard/.adds/grimmory-sync/grimmory-sync

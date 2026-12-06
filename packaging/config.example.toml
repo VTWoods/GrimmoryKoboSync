@@ -1,0 +1,69 @@
+# GrimmoryKoboSync Configuration
+# Copy this file to: /mnt/onboard/.adds/grimmory-sync/config.toml
+
+[grimmory]
+# Base URL of your self-hosted Grimmory instance (no trailing slash needed)
+base_url = "https://books.example.com"
+
+# Sync mode:
+#   "kobo" - Uses Grimmory's Kobo Sync token (/api/kobo/<token>/v1/library/sync).
+#            Automatically syncs your Grimmory Kobo shelf and uses server-side kepubify.
+#   "rest" - Uses Grimmory's REST API (/api/v1/) with username/password or api_token.
+mode = "kobo"
+
+# Required when mode = "kobo" (from Grimmory Settings -> Kobo Sync)
+kobo_token = "YOUR_GRIMMORY_KOBO_SYNC_TOKEN"
+
+# Required when mode = "rest" (either api_token OR username + password)
+# api_token = ""
+# username = ""
+# password = ""
+
+# Optional shelf filter when mode = "rest" (leave empty to sync all books)
+# shelves = ["Kobo"]
+
+# Set to true only if using a self-signed certificate on your local LAN
+insecure_skip_verify = false
+
+# Per-request HTTP timeout in seconds
+http_timeout_seconds = 120
+
+[sync]
+# Destination folder on the Kobo user partition
+download_dir = "/mnt/onboard/Grimmory"
+
+# Manifest & log files
+state_file = "/mnt/onboard/.adds/grimmory-sync/state.json"
+log_file = "/mnt/onboard/.adds/grimmory-sync/sync.log"
+
+# Organize downloaded books into Author subfolders
+subdir_by_author = true
+
+# Delete local book files if they are removed from your synced Grimmory shelf
+delete_removed = false
+
+# Prefer .kepub.epub when Grimmory offers multiple formats
+prefer_kepub = true
+
+[wifi]
+# Maximum seconds to wait for Wi-Fi to connect and reach Grimmory
+connect_timeout_seconds = 45
+
+# Interval in seconds for the background Wi-Fi keepalive check
+keep_alive_interval_seconds = 15
+
+# If Wi-Fi was off before tapping Sync, put the device back into Airplane Mode afterward
+restore_wifi_off = true
+
+[nickel]
+# Set to true to run pfmRescanBooksFull instead of pfmRescanBooks
+full_rescan = false
+
+# Wait for Nickel's pfmDoneProcessing signal before exiting
+wait_for_rescan = false
+
+# Toast notification display duration in milliseconds
+toast_duration_ms = 3500
+
+# Minimum interval between e-ink progress dialog refreshes (milliseconds)
+progress_throttle_ms = 400
