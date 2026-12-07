@@ -12,6 +12,7 @@ import (
 	"github.com/VTWoods/GrimmoryKoboSync/internal/config"
 	"github.com/VTWoods/GrimmoryKoboSync/internal/grimmory"
 	"github.com/VTWoods/GrimmoryKoboSync/internal/nickel"
+	"github.com/VTWoods/GrimmoryKoboSync/internal/wifi"
 )
 
 // WifiKeeper abstracts the Wi-Fi lifecycle manager so Engine can be unit-tested.
@@ -341,6 +342,11 @@ func (e *Engine) handleRunError(summary Summary, syncCtx context.Context, closeD
 		summary.Cancelled = true
 		_ = e.nickel.Toast(e.cfg.Nickel.ToastDurationMs, "Grimmory Sync", "Sync cancelled.")
 		return summary, context.Canceled
+	}
+	if errors.Is(err, wifi.ErrAirplaneMode) {
+		e.logger.Warn("sync aborted: airplane mode is enabled")
+		_ = e.nickel.ShowAlert("Airplane Mode Enabled", "Please disable Airplane Mode before syncing with Grimmory.", "OK")
+		return summary, err
 	}
 	e.logger.Error("sync failed", "error", err)
 	_ = e.nickel.ShowAlert("Grimmory Sync Failed", err.Error(), "OK")

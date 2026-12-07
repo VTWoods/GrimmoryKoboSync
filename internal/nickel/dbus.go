@@ -8,16 +8,28 @@ import (
 	"github.com/godbus/dbus/v5"
 )
 
+type dbusConn interface {
+	Object(dest string, path dbus.ObjectPath) dbus.BusObject
+	AddMatchSignal(options ...dbus.MatchOption) error
+	Signal(ch chan<- *dbus.Signal)
+	RemoveSignal(ch chan<- *dbus.Signal)
+	Close() error
+}
+
+var connectSystemBus = func() (dbusConn, error) {
+	return dbus.ConnectSystemBus()
+}
+
 // DBusClient communicates directly with NickelDBus over the system D-Bus.
 type DBusClient struct {
-	conn *dbus.Conn
+	conn dbusConn
 	obj  dbus.BusObject
 	mu   sync.Mutex
 }
 
 // NewDBusClient connects to the system D-Bus and verifies that NickelDBus is reachable.
 func NewDBusClient() (*DBusClient, error) {
-	conn, err := dbus.ConnectSystemBus()
+	conn, err := connectSystemBus()
 	if err != nil {
 		return nil, fmt.Errorf("connect system D-Bus: %w", err)
 	}

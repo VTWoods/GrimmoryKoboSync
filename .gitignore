@@ -9,7 +9,9 @@
 /grimmory-sync
 
 # Local config & runtime state
-config.toml
+config.yaml
+config.yml
+*~
 state.json
 sync.log
 *.part

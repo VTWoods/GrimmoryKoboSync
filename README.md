@@ -2,7 +2,7 @@
 
 A lightweight, zero-dependency Kobo e-reader synchronization client for **Grimmory** (the self-hosted digital library manager). Launched directly from **NickelMenu**, it uses **NickelDBus** over D-Bus to:
 
-1. **Keep Wi-Fi awake** for the entire transfer (`nsForceWifi("enable")`, `wfmConnectWirelessSilently`, plus a background watchdog and automatic cleanup/restore).
+1. **Keep Wi-Fi awake** for the entire transfer (`nsForceWifi("enable")`, `wfmConnectWirelessSilently`, and automatic state restore on completion).
 2. **Synchronize books from Grimmory** into `/mnt/onboard/Grimmory/` with FAT32-safe filenames, atomic `.part` writes, and incremental manifest tracking (`state.json`).
 3. **Display native Kobo progress dialogs** with a live progress bar and a working **Cancel** button (`dlgConfirm*` + `dlgConfirmResult`).
 4. **Refresh your Kobo library** automatically when books are added, updated, or removed (`pfmRescanBooks` / `pfmRescanBooksFull`).
@@ -23,40 +23,39 @@ Install both mods on your Kobo before installing `GrimmoryKoboSync`:
 1. Download the latest `GrimmoryKoboSync-vX.Y.Z-kobo.zip` from **Releases** (or build it yourself with `make package`).
 2. Connect your Kobo to your computer via USB and extract the zip directly onto the root of the Kobo drive (`/mnt/onboard`). This creates:
    - `.adds/grimmory-sync/grimmory-sync`
-   - `.adds/grimmory-sync/config.example.toml`
+   - `.adds/grimmory-sync/config.example.yaml`
    - `.adds/nm/grimmory`
-3. Copy `.adds/grimmory-sync/config.example.toml` to `.adds/grimmory-sync/config.toml` and edit it with your Grimmory URL and token/credentials.
+3. Copy `.adds/grimmory-sync/config.example.yaml` to `.adds/grimmory-sync/config.yaml` and edit it with your Grimmory URL and token/credentials.
 4. Safely eject your Kobo. A **Sync Grimmory** entry will appear in your NickelMenu (`main` and `library` menus).
 
 ---
 
 ## Configuration
 
-`GrimmoryKoboSync` supports two Grimmory synchronization modes in `.adds/grimmory-sync/config.toml`:
+`GrimmoryKoboSync` supports two Grimmory synchronization modes in `.adds/grimmory-sync/config.yaml`:
 
-### Mode 1: Kobo Sync Token (Recommended)
-Uses Grimmory's built-in Kobo sync endpoint (`/api/kobo/<token>/v1/library/sync`), automatically honoring your configured Grimmory Kobo shelf and server-side `kepubify` (`.kepub.epub`) conversion:
+### Mode 1: Kobo Sync URL (Recommended)
+Paste the Kobo Sync URL from Grimmory (**Settings → Kobo Sync**). This automatically honors your configured Grimmory Kobo shelf and server-side `kepubify` (`.kepub.epub`) conversion:
 
-```toml
-[grimmory]
-base_url = "https://books.example.com"
-mode = "kobo"
-kobo_token = "YOUR_GRIMMORY_KOBO_SYNC_TOKEN"
+```yaml
+grimmory:
+  base_url: "https://books.example.com/api/kobo/YOUR_GRIMMORY_KOBO_SYNC_TOKEN"
 ```
 
 ### Mode 2: Grimmory REST API
 Uses `/api/v1/auth/login` (or `api_token`) and `/api/v1/books`, with optional shelf filtering:
 
-```toml
-[grimmory]
-base_url = "https://books.example.com"
-mode = "rest"
-username = "your-username"
-password = "your-password"
-shelves = ["Kobo"]
+```yaml
+grimmory:
+  base_url: "https://books.example.com"
+  mode: "rest"
+  username: "your-username"
+  password: "your-password"
+  shelves:
+    - "Kobo"
 ```
 
-See [packaging/config.example.toml](packaging/config.example.toml) for all options (`delete_removed`, `restore_wifi_off`, `full_rescan`, `prefer_kepub`, etc.).
+See [packaging/config.example.yaml](packaging/config.example.yaml) for all options (`delete_removed`, `full_rescan`, `prefer_kepub`, etc.).
 
 ---
 
@@ -74,11 +73,11 @@ make package
 ```
 
 ### Local Dry-Run Testing
-You can test your `config.toml` against a live Grimmory server on your workstation without a Kobo by passing `-dry-run`:
+You can test your `config.yaml` against a live Grimmory server on your workstation without a Kobo by passing `-dry-run`:
 
 ```bash
 make build
-./bin/grimmory-sync -config ./config.toml -dry-run
+./bin/grimmory-sync -config ./config.yaml -dry-run
 ```
 
 ---

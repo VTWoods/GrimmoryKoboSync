@@ -18,7 +18,7 @@ package: build-kobo
 	mkdir -p dist/stage/.adds/grimmory-sync dist/stage/.adds/nm
 	cp bin/$(APP_NAME)-armv7 dist/stage/.adds/grimmory-sync/$(APP_NAME)
 	chmod +x dist/stage/.adds/grimmory-sync/$(APP_NAME)
-	cp packaging/config.example.toml dist/stage/.adds/grimmory-sync/config.example.toml
+	cp packaging/config.example.yaml dist/stage/.adds/grimmory-sync/config.example.yaml
 	cp packaging/nm/grimmory dist/stage/.adds/nm/grimmory
 	cd dist/stage && zip -r ../GrimmoryKoboSync-$(VERSION)-kobo.zip .adds
 

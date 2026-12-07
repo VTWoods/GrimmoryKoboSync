@@ -8,62 +8,60 @@ import (
 	"strings"
 	"time"
 
-	"github.com/BurntSushi/toml"
+	"gopkg.in/yaml.v3"
 )
 
 const (
 	ModeKobo = "kobo"
 	ModeREST = "rest"
 
-	DefaultConfigPath = "/mnt/onboard/.adds/grimmory-sync/config.toml"
+	DefaultConfigPath = "/mnt/onboard/.adds/grimmory-sync/config.yaml"
 )
 
 // Config holds all configuration options for GrimmoryKoboSync.
 type Config struct {
-	Grimmory GrimmoryConfig `toml:"grimmory"`
-	Sync     SyncConfig     `toml:"sync"`
-	Wifi     WifiConfig     `toml:"wifi"`
-	Nickel   NickelConfig   `toml:"nickel"`
+	Grimmory GrimmoryConfig `yaml:"grimmory"`
+	Sync     SyncConfig     `yaml:"sync"`
+	Wifi     WifiConfig     `yaml:"wifi"`
+	Nickel   NickelConfig   `yaml:"nickel"`
 }
 
 // GrimmoryConfig controls how GrimmoryKoboSync connects to and authenticates with Grimmory.
 type GrimmoryConfig struct {
-	BaseURL            string   `toml:"base_url"`
-	Mode               string   `toml:"mode"`
-	KoboToken          string   `toml:"kobo_token"`
-	Username           string   `toml:"username"`
-	Password           string   `toml:"password"`
-	APIToken           string   `toml:"api_token"`
-	Shelves            []string `toml:"shelves"`
-	InsecureSkipVerify bool     `toml:"insecure_skip_verify"`
-	HTTPTimeoutSeconds int      `toml:"http_timeout_seconds"`
+	BaseURL            string   `yaml:"base_url"`
+	Mode               string   `yaml:"mode"`
+	KoboToken          string   `yaml:"kobo_token"`
+	Username           string   `yaml:"username"`
+	Password           string   `yaml:"password"`
+	APIToken           string   `yaml:"api_token"`
+	Shelves            []string `yaml:"shelves"`
+	InsecureSkipVerify bool     `yaml:"insecure_skip_verify"`
+	HTTPTimeoutSeconds int      `yaml:"http_timeout_seconds"`
 }
 
 // SyncConfig controls local storage, manifest tracking, and file sync behavior.
 type SyncConfig struct {
-	DownloadDir    string `toml:"download_dir"`
-	StateFile      string `toml:"state_file"`
-	LogFile        string `toml:"log_file"`
-	LockFile       string `toml:"lock_file"`
-	SubdirByAuthor bool   `toml:"subdir_by_author"`
-	DeleteRemoved  bool   `toml:"delete_removed"`
-	PreferKepub    bool   `toml:"prefer_kepub"`
+	DownloadDir    string `yaml:"download_dir"`
+	StateFile      string `yaml:"state_file"`
+	LogFile        string `yaml:"log_file"`
+	LockFile       string `yaml:"lock_file"`
+	SubdirByAuthor bool   `yaml:"subdir_by_author"`
+	DeleteRemoved  bool   `yaml:"delete_removed"`
+	PreferKepub    bool   `yaml:"prefer_kepub"`
 }
 
-// WifiConfig controls how Wi-Fi is enabled, kept alive, and restored.
+// WifiConfig controls how Wi-Fi is enabled and restored.
 type WifiConfig struct {
-	ConnectTimeoutSeconds    int    `toml:"connect_timeout_seconds"`
-	KeepAliveIntervalSeconds int    `toml:"keep_alive_interval_seconds"`
-	RestoreWifiOff           bool   `toml:"restore_wifi_off"`
-	KoboConfigPath           string `toml:"kobo_config_path"`
+	ConnectTimeoutSeconds int    `yaml:"connect_timeout_seconds"`
+	KoboConfigPath        string `yaml:"kobo_config_path"`
 }
 
 // NickelConfig controls NickelDBus UI feedback and post-sync library scanning.
 type NickelConfig struct {
-	FullRescan         bool `toml:"full_rescan"`
-	WaitForRescan      bool `toml:"wait_for_rescan"`
-	ToastDurationMs    int  `toml:"toast_duration_ms"`
-	ProgressThrottleMs int  `toml:"progress_throttle_ms"`
+	FullRescan         bool `yaml:"full_rescan"`
+	WaitForRescan      bool `yaml:"wait_for_rescan"`
+	ToastDurationMs    int  `yaml:"toast_duration_ms"`
+	ProgressThrottleMs int  `yaml:"progress_throttle_ms"`
 }
 
 // Default returns a Config populated with safe defaults for Kobo devices.
@@ -83,10 +81,8 @@ func Default() Config {
 			PreferKepub:    true,
 		},
 		Wifi: WifiConfig{
-			ConnectTimeoutSeconds:    45,
-			KeepAliveIntervalSeconds: 15,
-			RestoreWifiOff:           true,
-			KoboConfigPath:           "/mnt/onboard/.kobo/Kobo/Kobo eReader.conf",
+			ConnectTimeoutSeconds: 45,
+			KoboConfigPath:        "/mnt/onboard/.kobo/Kobo/Kobo eReader.conf",
 		},
 		Nickel: NickelConfig{
 			FullRescan:         false,
@@ -97,7 +93,7 @@ func Default() Config {
 	}
 }
 
-// Load reads, parses, and validates a TOML configuration file.
+// Load reads, parses, and validates a YAML configuration file.
 func Load(path string) (Config, error) {
 	cfg := Default()
 
@@ -106,7 +102,7 @@ func Load(path string) (Config, error) {
 		return cfg, fmt.Errorf("read config %q: %w", path, err)
 	}
 
-	if _, err := toml.Decode(string(data), &cfg); err != nil {
+	if err := yaml.Unmarshal(data, &cfg); err != nil {
 		return cfg, fmt.Errorf("parse config %q: %w", path, err)
 	}
 
@@ -141,9 +137,8 @@ func (c Config) Validate() error {
 
 	switch c.Grimmory.Mode {
 	case ModeKobo:
-		if c.Grimmory.KoboToken == "" {
-			return errors.New("grimmory.kobo_token is required when grimmory.mode is \"kobo\"")
-		}
+		// base_url may already include /api/kobo/<token> as provided by Grimmory;
+		// kobo_token is optional when the full URL is given.
 	case ModeREST:
 		if c.Grimmory.APIToken == "" && (c.Grimmory.Username == "" || c.Grimmory.Password == "") {
 			return errors.New("grimmory.api_token or grimmory.username+password is required when grimmory.mode is \"rest\"")
@@ -164,9 +159,6 @@ func (c Config) Validate() error {
 	if c.Wifi.ConnectTimeoutSeconds <= 0 {
 		return errors.New("wifi.connect_timeout_seconds must be positive")
 	}
-	if c.Wifi.KeepAliveIntervalSeconds <= 0 {
-		return errors.New("wifi.keep_alive_interval_seconds must be positive")
-	}
 	return nil
 }
 
@@ -178,11 +170,6 @@ func (c GrimmoryConfig) HTTPTimeout() time.Duration {
 // ConnectTimeout returns the configured Wi-Fi connection wait timeout.
 func (c WifiConfig) ConnectTimeout() time.Duration {
 	return time.Duration(c.ConnectTimeoutSeconds) * time.Second
-}
-
-// KeepAliveInterval returns the configured Wi-Fi watchdog check interval.
-func (c WifiConfig) KeepAliveInterval() time.Duration {
-	return time.Duration(c.KeepAliveIntervalSeconds) * time.Second
 }
 
 // ProgressThrottle returns the minimum delay between progress UI updates.

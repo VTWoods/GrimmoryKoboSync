@@ -21,7 +21,12 @@ import (
 	"github.com/VTWoods/GrimmoryKoboSync/internal/wifi"
 )
 
-var version = "dev"
+var (
+	version         = "dev"
+	newNickelClient = func() (nickel.Client, error) {
+		return nickel.NewDBusClient()
+	}
+)
 
 func main() {
 	os.Exit(run(os.Args[1:]))
@@ -29,7 +34,7 @@ func main() {
 
 func run(args []string) int {
 	fs := flag.NewFlagSet("grimmory-sync", flag.ContinueOnError)
-	configPath := fs.String("config", config.DefaultConfigPath, "Path to config.toml")
+	configPath := fs.String("config", config.DefaultConfigPath, "Path to config.yaml")
 	dryRun := fs.Bool("dry-run", false, "Use a dry-run NickelDBus mock (for desktop testing)")
 	showVersion := fs.Bool("version", false, "Print version and exit")
 	if err := fs.Parse(args); err != nil {
@@ -45,7 +50,7 @@ func run(args []string) int {
 	if err != nil {
 		fmt.Fprintf(os.Stderr, "grimmory-sync: %v\n", err)
 		if !*dryRun {
-			if nc, nErr := nickel.NewDBusClient(); nErr == nil {
+			if nc, nErr := newNickelClient(); nErr == nil {
 				_ = nc.ShowAlert("Grimmory Sync Config Error", err.Error(), "OK")
 				_ = nc.Close()
 			}
@@ -63,7 +68,7 @@ func run(args []string) int {
 	if *dryRun {
 		nc = &nickel.DryRunClient{Logger: logger}
 	} else {
-		dbusClient, err := nickel.NewDBusClient()
+		dbusClient, err := newNickelClient()
 		if err != nil {
 			logger.Error("unable to connect to NickelDBus", "error", err)
 			return 1

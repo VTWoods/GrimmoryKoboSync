@@ -3,6 +3,7 @@ package wifi
 import (
 	"bufio"
 	"context"
+	"errors"
 	"fmt"
 	"log/slog"
 	"net"
@@ -16,10 +17,13 @@ import (
 	"github.com/VTWoods/GrimmoryKoboSync/internal/nickel"
 )
 
+// ErrAirplaneMode is returned when Airplane Mode is enabled on the Kobo.
+var ErrAirplaneMode = errors.New("airplane mode is enabled; please turn off airplane mode and try again")
+
 // ProbeFunc checks whether the remote server is currently reachable over the network.
 type ProbeFunc func(ctx context.Context, addr string) bool
 
-// Manager ensures Wi-Fi is connected and stays awake throughout the sync,
+// Manager ensures Wi-Fi is connected and ForceWifiOn is enabled for the sync,
 // restoring prior power-saving settings when Release is called.
 type Manager struct {
 	cfg       config.WifiConfig
@@ -33,8 +37,6 @@ type Manager struct {
 	released     bool
 	hadForceWifi bool
 	wasConnected bool
-	stopKeepLive context.CancelFunc
-	wg           sync.WaitGroup
 }
 
 // NewManager creates a Wi-Fi lifecycle manager targeting the given Grimmory base URL.
@@ -51,12 +53,17 @@ func NewManager(cfg config.WifiConfig, targetURL string, nc nickel.Client, logge
 	}
 }
 
-// Acquire enables ForceWifiOn, connects Wi-Fi if needed, waits until the Grimmory
-// server is reachable, and starts a background keepalive watchdog.
+// Acquire verifies Airplane Mode is off, enables ForceWifiOn, connects Wi-Fi if needed,
+// and waits until the Grimmory server is reachable.
 func (m *Manager) Acquire(ctx context.Context, netConnected <-chan struct{}) error {
 	addr, err := targetAddress(m.targetURL)
 	if err != nil {
 		return err
+	}
+
+	if readAirplaneModeSetting(m.cfg.KoboConfigPath) {
+		m.logger.Warn("aborting sync because Airplane Mode is enabled")
+		return ErrAirplaneMode
 	}
 
 	m.mu.Lock()
@@ -69,21 +76,18 @@ func (m *Manager) Acquire(ctx context.Context, netConnected <-chan struct{}) err
 	m.acquired = true
 	m.mu.Unlock()
 
-	m.logger.Info("acquiring Wi-Fi keepalive",
+	m.logger.Info("acquiring Wi-Fi",
 		"had_force_wifi", m.hadForceWifi,
 		"was_connected", m.wasConnected,
 		"target", addr,
 	)
 
-	// Always enable ForceWifiOn so Nickel's wireless watchdog does not drop Wi-Fi mid-sync.
+	// Enable ForceWifiOn so Nickel does not automatically power down Wi-Fi mid-sync.
 	if err := m.nickel.ForceWifi("enable"); err != nil {
 		m.logger.Warn("nsForceWifi(enable) failed; continuing", "error", err)
 	}
 
 	if !m.wasConnected {
-		if err := m.nickel.SetAirplaneMode("disable"); err != nil {
-			m.logger.Warn("wfmSetAirplaneMode(disable) failed; continuing", "error", err)
-		}
 		if err := m.nickel.ConnectWirelessSilently(); err != nil {
 			m.Release()
 			return fmt.Errorf("request wireless connection: %w", err)
@@ -95,18 +99,10 @@ func (m *Manager) Acquire(ctx context.Context, netConnected <-chan struct{}) err
 		}
 	}
 
-	keepCtx, cancel := context.WithCancel(context.Background())
-	m.mu.Lock()
-	m.stopKeepLive = cancel
-	m.mu.Unlock()
-
-	m.wg.Add(1)
-	go m.keepAliveLoop(keepCtx, addr)
-
 	return nil
 }
 
-// Release stops the keepalive watchdog and restores prior Wi-Fi / ForceWifiOn settings.
+// Release restores prior ForceWifiOn settings so Nickel can manage idle Wi-Fi power saving.
 // Safe to call multiple times.
 func (m *Manager) Release() {
 	m.mu.Lock()
@@ -115,27 +111,13 @@ func (m *Manager) Release() {
 		return
 	}
 	m.released = true
-	cancel := m.stopKeepLive
 	hadForce := m.hadForceWifi
-	wasConn := m.wasConnected
 	m.mu.Unlock()
-
-	if cancel != nil {
-		cancel()
-	}
-	m.wg.Wait()
 
 	if !hadForce {
 		m.logger.Info("restoring ForceWifiOn=false")
 		if err := m.nickel.ForceWifi("disable"); err != nil {
 			m.logger.Warn("nsForceWifi(disable) failed", "error", err)
-		}
-	}
-
-	if !wasConn && m.cfg.RestoreWifiOff {
-		m.logger.Info("Wi-Fi was offline before sync; restoring airplane mode")
-		if err := m.nickel.SetAirplaneMode("enable"); err != nil {
-			m.logger.Warn("wfmSetAirplaneMode(enable) failed", "error", err)
 		}
 	}
 }
@@ -180,26 +162,6 @@ func (m *Manager) waitForConnectivity(ctx context.Context, addr string, netConne
 	}
 }
 
-func (m *Manager) keepAliveLoop(ctx context.Context, addr string) {
-	defer m.wg.Done()
-
-	ticker := time.NewTicker(m.cfg.KeepAliveInterval())
-	defer ticker.Stop()
-
-	for {
-		select {
-		case <-ctx.Done():
-			return
-		case <-ticker.C:
-			if !m.probe(ctx, addr) {
-				m.logger.Warn("Wi-Fi connectivity drop detected; re-enabling ForceWifi and reconnecting")
-				_ = m.nickel.ForceWifi("enable")
-				_ = m.nickel.ConnectWirelessSilently()
-			}
-		}
-	}
-}
-
 func targetAddress(rawURL string) (string, error) {
 	u, err := url.Parse(rawURL)
 	if err != nil || u.Host == "" {
@@ -229,6 +191,15 @@ func defaultTCPProbe(ctx context.Context, addr string) bool {
 
 // readForceWifiSetting parses Kobo eReader.conf to see if [DeveloperSettings] ForceWifiOn=true.
 func readForceWifiSetting(path string) bool {
+	return readKoboBoolSetting(path, "[DeveloperSettings]", "ForceWifiOn")
+}
+
+// readAirplaneModeSetting parses Kobo eReader.conf to see if [ApplicationPreferences] AIRPLANE_MODE=true.
+func readAirplaneModeSetting(path string) bool {
+	return readKoboBoolSetting(path, "[ApplicationPreferences]", "AIRPLANE_MODE")
+}
+
+func readKoboBoolSetting(path, section, key string) bool {
 	if path == "" {
 		return false
 	}
@@ -238,7 +209,7 @@ func readForceWifiSetting(path string) bool {
 	}
 	defer f.Close()
 
-	inDevSection := false
+	inSection := false
 	scanner := bufio.NewScanner(f)
 	for scanner.Scan() {
 		line := strings.TrimSpace(scanner.Text())
@@ -246,17 +217,17 @@ func readForceWifiSetting(path string) bool {
 			continue
 		}
 		if strings.HasPrefix(line, "[") && strings.HasSuffix(line, "]") {
-			inDevSection = strings.EqualFold(line, "[DeveloperSettings]")
+			inSection = strings.EqualFold(line, section)
 			continue
 		}
-		if !inDevSection {
+		if !inSection {
 			continue
 		}
 		k, v, ok := strings.Cut(line, "=")
 		if !ok {
 			continue
 		}
-		if strings.EqualFold(strings.TrimSpace(k), "ForceWifiOn") {
+		if strings.EqualFold(strings.TrimSpace(k), key) {
 			return strings.EqualFold(strings.TrimSpace(v), "true")
 		}
 	}

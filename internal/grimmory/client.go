@@ -193,8 +193,19 @@ type koboDownloadURL struct {
 	Size   int64  `json:"Size"`
 }
 
+func (c *Client) koboSyncEndpoint() string {
+	if c.cfg.KoboToken == "" {
+		return c.cfg.BaseURL + "/v1/library/sync"
+	}
+	suffix := "/api/kobo/" + url.PathEscape(c.cfg.KoboToken)
+	if strings.HasSuffix(c.cfg.BaseURL, suffix) {
+		return c.cfg.BaseURL + "/v1/library/sync"
+	}
+	return c.cfg.BaseURL + suffix + "/v1/library/sync"
+}
+
 func (c *Client) fetchKoboSync(ctx context.Context, initialToken string) (CatalogResult, error) {
-	endpoint := fmt.Sprintf("%s/api/kobo/%s/v1/library/sync", c.cfg.BaseURL, url.PathEscape(c.cfg.KoboToken))
+	endpoint := c.koboSyncEndpoint()
 	token := initialToken
 
 	byID := make(map[string]RemoteBook)

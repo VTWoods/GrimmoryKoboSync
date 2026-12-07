@@ -4,15 +4,16 @@ import (
 	"os"
 	"path/filepath"
 	"testing"
+	"time"
 )
 
 func TestLoadKoboModeDefaults(t *testing.T) {
 	dir := t.TempDir()
-	path := filepath.Join(dir, "config.toml")
+	path := filepath.Join(dir, "config.yaml")
 	content := `
-[grimmory]
-base_url = "https://books.example.com/"
-kobo_token = "abc123token"
+grimmory:
+  base_url: "https://books.example.com/api/kobo/abc123token/"
+  mode: ""
 `
 	if err := os.WriteFile(path, []byte(content), 0o600); err != nil {
 		t.Fatalf("write config: %v", err)
@@ -23,7 +24,7 @@ kobo_token = "abc123token"
 		t.Fatalf("Load returned error: %v", err)
 	}
 
-	if cfg.Grimmory.BaseURL != "https://books.example.com" {
+	if cfg.Grimmory.BaseURL != "https://books.example.com/api/kobo/abc123token" {
 		t.Errorf("BaseURL = %q, want trailing slash trimmed", cfg.Grimmory.BaseURL)
 	}
 	if cfg.Grimmory.Mode != ModeKobo {
@@ -32,24 +33,23 @@ kobo_token = "abc123token"
 	if cfg.Sync.DownloadDir != "/mnt/onboard/Grimmory" {
 		t.Errorf("DownloadDir = %q, want default", cfg.Sync.DownloadDir)
 	}
-	if !cfg.Wifi.RestoreWifiOff {
-		t.Errorf("RestoreWifiOff = false, want true")
-	}
 }
 
 func TestLoadRESTModeValidation(t *testing.T) {
 	dir := t.TempDir()
-	path := filepath.Join(dir, "config.toml")
+	path := filepath.Join(dir, "config.yaml")
 	content := `
-[grimmory]
-base_url = "http://192.168.1.50:6060"
-mode = "rest"
-username = "reader"
-password = "secret"
-shelves = ["Kobo", "Favorites"]
+grimmory:
+  base_url: "http://192.168.1.50:6060"
+  mode: "REST"
+  username: "reader"
+  password: "secret"
+  shelves:
+    - "Kobo"
+    - "Favorites"
 
-[sync]
-delete_removed = true
+sync:
+  delete_removed: true
 `
 	if err := os.WriteFile(path, []byte(content), 0o600); err != nil {
 		t.Fatalf("write config: %v", err)
@@ -70,57 +70,79 @@ delete_removed = true
 	}
 }
 
+func TestLoadErrors(t *testing.T) {
+	// Missing file.
+	if _, err := Load(filepath.Join(t.TempDir(), "missing.yaml")); err == nil {
+		t.Fatal("expected error for missing file")
+	}
+
+	// Invalid YAML syntax.
+	dir := t.TempDir()
+	badYAML := filepath.Join(dir, "bad.yaml")
+	if err := os.WriteFile(badYAML, []byte("grimmory:\n  base_url: [unterminated\n"), 0o600); err != nil {
+		t.Fatalf("write bad yaml: %v", err)
+	}
+	if _, err := Load(badYAML); err == nil {
+		t.Fatal("expected parse error for invalid YAML")
+	}
+
+	// Validation failure via Load.
+	invalidCfg := filepath.Join(dir, "invalid.yaml")
+	if err := os.WriteFile(invalidCfg, []byte("grimmory:\n  base_url: \"\"\n"), 0o600); err != nil {
+		t.Fatalf("write invalid config: %v", err)
+	}
+	if _, err := Load(invalidCfg); err == nil {
+		t.Fatal("expected validation error from Load")
+	}
+}
+
 func TestValidateErrors(t *testing.T) {
+	validBase := func() Config {
+		c := Default()
+		c.Grimmory.BaseURL = "https://books.example.com"
+		c.Grimmory.KoboToken = "tok"
+		return c
+	}
+
 	cases := []struct {
-		name string
-		cfg  Config
+		name   string
+		mutate func(*Config)
 	}{
-		{
-			name: "missing base_url",
-			cfg:  Default(),
-		},
-		{
-			name: "invalid scheme",
-			cfg: func() Config {
-				c := Default()
-				c.Grimmory.BaseURL = "ftp://example.com"
-				c.Grimmory.KoboToken = "tok"
-				return c
-			}(),
-		},
-		{
-			name: "missing kobo token",
-			cfg: func() Config {
-				c := Default()
-				c.Grimmory.BaseURL = "https://books.example.com"
-				return c
-			}(),
-		},
-		{
-			name: "missing rest auth",
-			cfg: func() Config {
-				c := Default()
-				c.Grimmory.BaseURL = "https://books.example.com"
-				c.Grimmory.Mode = ModeREST
-				return c
-			}(),
-		},
-		{
-			name: "unknown mode",
-			cfg: func() Config {
-				c := Default()
-				c.Grimmory.BaseURL = "https://books.example.com"
-				c.Grimmory.Mode = "opds"
-				return c
-			}(),
-		},
+		{"missing base_url", func(c *Config) { c.Grimmory.BaseURL = "" }},
+		{"invalid scheme", func(c *Config) { c.Grimmory.BaseURL = "ftp://example.com" }},
+		{"missing rest auth", func(c *Config) { c.Grimmory.Mode = ModeREST; c.Grimmory.APIToken = ""; c.Grimmory.Username = "" }},
+		{"unknown mode", func(c *Config) { c.Grimmory.Mode = "opds" }},
+		{"empty download_dir", func(c *Config) { c.Sync.DownloadDir = "   " }},
+		{"empty state_file", func(c *Config) { c.Sync.StateFile = "" }},
+		{"non-positive http timeout", func(c *Config) { c.Grimmory.HTTPTimeoutSeconds = 0 }},
+		{"non-positive connect timeout", func(c *Config) { c.Wifi.ConnectTimeoutSeconds = -1 }},
 	}
 
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
-			if err := tc.cfg.Validate(); err == nil {
+			cfg := validBase()
+			tc.mutate(&cfg)
+			if err := cfg.Validate(); err == nil {
 				t.Fatalf("expected validation error for %s, got nil", tc.name)
 			}
 		})
+	}
+}
+
+func TestDurationHelpers(t *testing.T) {
+	cfg := Default()
+	if got := cfg.Grimmory.HTTPTimeout(); got != 120*time.Second {
+		t.Errorf("HTTPTimeout = %v, want 120s", got)
+	}
+	if got := cfg.Wifi.ConnectTimeout(); got != 45*time.Second {
+		t.Errorf("ConnectTimeout = %v, want 45s", got)
+	}
+	if got := cfg.Nickel.ProgressThrottle(); got != 400*time.Millisecond {
+		t.Errorf("ProgressThrottle = %v, want 400ms", got)
+	}
+
+	cfg.Nickel.ProgressThrottleMs = 0
+	if got := cfg.Nickel.ProgressThrottle(); got != 0 {
+		t.Errorf("ProgressThrottle(0) = %v, want 0", got)
 	}
 }
