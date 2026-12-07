@@ -12,6 +12,9 @@ import (
 )
 
 const (
+	ModeKobo = "kobo"
+	ModeREST = "rest"
+
 	DefaultConfigPath = "/mnt/onboard/.adds/grimmory-sync/config.toml"
 )
 
@@ -23,11 +26,14 @@ type Config struct {
 	Nickel   NickelConfig   `toml:"nickel"`
 }
 
-// GrimmoryConfig controls how GrimmoryKoboSync connects to and authenticates with Grimmory's OPDS feed.
+// GrimmoryConfig controls how GrimmoryKoboSync connects to and authenticates with Grimmory.
 type GrimmoryConfig struct {
-	OPDSURL            string   `toml:"opds_url"`
+	BaseURL            string   `toml:"base_url"`
+	Mode               string   `toml:"mode"`
+	KoboToken          string   `toml:"kobo_token"`
 	Username           string   `toml:"username"`
 	Password           string   `toml:"password"`
+	APIToken           string   `toml:"api_token"`
 	Shelves            []string `toml:"shelves"`
 	InsecureSkipVerify bool     `toml:"insecure_skip_verify"`
 	HTTPTimeoutSeconds int      `toml:"http_timeout_seconds"`
@@ -64,6 +70,7 @@ type NickelConfig struct {
 func Default() Config {
 	return Config{
 		Grimmory: GrimmoryConfig{
+			Mode:               ModeKobo,
 			HTTPTimeoutSeconds: 120,
 		},
 		Sync: SyncConfig{
@@ -112,18 +119,37 @@ func Load(path string) (Config, error) {
 }
 
 func (c *Config) normalize() {
-	c.Grimmory.OPDSURL = strings.TrimSpace(c.Grimmory.OPDSURL)
+	c.Grimmory.BaseURL = strings.TrimRight(strings.TrimSpace(c.Grimmory.BaseURL), "/")
+	c.Grimmory.Mode = strings.ToLower(strings.TrimSpace(c.Grimmory.Mode))
+	if c.Grimmory.Mode == "" {
+		c.Grimmory.Mode = ModeKobo
+	}
+	c.Grimmory.KoboToken = strings.TrimSpace(c.Grimmory.KoboToken)
+	c.Grimmory.APIToken = strings.TrimSpace(c.Grimmory.APIToken)
 	c.Grimmory.Username = strings.TrimSpace(c.Grimmory.Username)
 }
 
 // Validate checks that required fields are present and well-formed.
 func (c Config) Validate() error {
-	if c.Grimmory.OPDSURL == "" {
-		return errors.New("grimmory.opds_url is required")
+	if c.Grimmory.BaseURL == "" {
+		return errors.New("grimmory.base_url is required")
 	}
-	u, err := url.Parse(c.Grimmory.OPDSURL)
+	u, err := url.Parse(c.Grimmory.BaseURL)
 	if err != nil || (u.Scheme != "http" && u.Scheme != "https") || u.Host == "" {
-		return fmt.Errorf("grimmory.opds_url %q must be a valid http or https URL", c.Grimmory.OPDSURL)
+		return fmt.Errorf("grimmory.base_url %q must be a valid http or https URL", c.Grimmory.BaseURL)
+	}
+
+	switch c.Grimmory.Mode {
+	case ModeKobo:
+		if c.Grimmory.KoboToken == "" {
+			return errors.New("grimmory.kobo_token is required when grimmory.mode is \"kobo\"")
+		}
+	case ModeREST:
+		if c.Grimmory.APIToken == "" && (c.Grimmory.Username == "" || c.Grimmory.Password == "") {
+			return errors.New("grimmory.api_token or grimmory.username+password is required when grimmory.mode is \"rest\"")
+		}
+	default:
+		return fmt.Errorf("unsupported grimmory.mode %q (expected %q or %q)", c.Grimmory.Mode, ModeKobo, ModeREST)
 	}
 
 	if strings.TrimSpace(c.Sync.DownloadDir) == "" {

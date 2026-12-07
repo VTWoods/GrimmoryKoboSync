@@ -20,10 +20,11 @@ type LocalBook struct {
 	SyncedAt  time.Time `json:"synced_at"`
 }
 
-// State tracks downloaded books between sync runs.
+// State tracks incremental sync tokens and downloaded books between runs.
 type State struct {
-	LastSync time.Time            `json:"last_sync"`
-	Books    map[string]LocalBook `json:"books"`
+	SyncToken string               `json:"sync_token,omitempty"`
+	LastSync  time.Time            `json:"last_sync"`
+	Books     map[string]LocalBook `json:"books"`
 }
 
 // LoadState reads the JSON sync manifest, returning an empty State if the file does not exist.

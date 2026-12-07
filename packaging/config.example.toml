@@ -2,18 +2,25 @@
 # Copy this file to: /mnt/onboard/.adds/grimmory-sync/config.toml
 
 [grimmory]
-# OPDS catalog URL of your self-hosted Grimmory instance.
-# You can point this to the root OPDS feed (e.g. /api/v1/opds) or directly to
-# a specific shelf/catalog OPDS feed URL.
-opds_url = "https://books.example.com/api/v1/opds"
+# Base URL of your self-hosted Grimmory instance (no trailing slash needed)
+base_url = "https://books.example.com"
 
-# HTTP Basic Auth credentials (leave blank if your OPDS feed does not require auth)
-username = "your-opds-username"
-password = "your-opds-password"
+# Sync mode:
+#   "kobo" - Uses Grimmory's Kobo Sync token (/api/kobo/<token>/v1/library/sync).
+#            Automatically syncs your Grimmory Kobo shelf and uses server-side kepubify.
+#   "rest" - Uses Grimmory's REST API (/api/v1/) with username/password or api_token.
+mode = "kobo"
 
-# Optional list of Grimmory shelf/library titles to sync when opds_url points
-# to the root OPDS navigation feed. Leave empty to sync All Books.
-shelves = []
+# Required when mode = "kobo" (from Grimmory Settings -> Kobo Sync)
+kobo_token = "YOUR_GRIMMORY_KOBO_SYNC_TOKEN"
+
+# Required when mode = "rest" (either api_token OR username + password)
+# api_token = ""
+# username = ""
+# password = ""
+
+# Optional shelf filter when mode = "rest" (leave empty to sync all books)
+# shelves = ["Kobo"]
 
 # Set to true only if using a self-signed certificate on your local LAN
 insecure_skip_verify = false
@@ -32,10 +39,10 @@ log_file = "/mnt/onboard/.adds/grimmory-sync/sync.log"
 # Organize downloaded books into Author subfolders
 subdir_by_author = true
 
-# Delete local book files if they are no longer present in the synced OPDS feed
+# Delete local book files if they are removed from your synced Grimmory shelf
 delete_removed = false
 
-# Prefer .kepub.epub when an OPDS entry exposes multiple acquisition formats
+# Prefer .kepub.epub when Grimmory offers multiple formats
 prefer_kepub = true
 
 [wifi]

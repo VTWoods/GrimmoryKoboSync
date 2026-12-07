@@ -56,7 +56,7 @@ func run(args []string) int {
 	logger, closeLog := setupLogger(cfg.Sync.LogFile)
 	defer closeLog()
 
-	logger.Info("starting grimmory-sync", "version", version, "opds_url", cfg.Grimmory.OPDSURL, "dry_run", *dryRun)
+	logger.Info("starting grimmory-sync", "version", version, "mode", cfg.Grimmory.Mode, "dry_run", *dryRun)
 
 	// Connect to NickelDBus (or dry-run logger).
 	var nc nickel.Client
@@ -89,7 +89,7 @@ func run(args []string) int {
 	defer stop()
 
 	apiClient := grimmory.NewClient(cfg.Grimmory, cfg.Sync.PreferKepub)
-	wifiMgr := wifi.NewManager(cfg.Wifi, cfg.Grimmory.OPDSURL, nc, logger)
+	wifiMgr := wifi.NewManager(cfg.Wifi, cfg.Grimmory.BaseURL, nc, logger)
 	engine := syncpkg.NewEngine(cfg, apiClient, nc, wifiMgr, logger)
 
 	summary, err := engine.Run(ctx)

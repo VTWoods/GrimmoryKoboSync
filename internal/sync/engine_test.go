@@ -19,7 +19,7 @@ type fakeAPI struct {
 	files   map[string]string
 }
 
-func (f *fakeAPI) FetchCatalog(ctx context.Context) (grimmory.CatalogResult, error) {
+func (f *fakeAPI) FetchCatalog(ctx context.Context, syncToken string) (grimmory.CatalogResult, error) {
 	return f.catalog, nil
 }
 
@@ -112,7 +112,8 @@ func TestSanitizePathComponent(t *testing.T) {
 func TestEngineFullSyncAndIncrementalSkip(t *testing.T) {
 	dir := t.TempDir()
 	cfg := config.Default()
-	cfg.Grimmory.OPDSURL = "https://books.example.com/api/v1/opds"
+	cfg.Grimmory.BaseURL = "https://books.example.com"
+	cfg.Grimmory.KoboToken = "tok"
 	cfg.Sync.DownloadDir = filepath.Join(dir, "Grimmory")
 	cfg.Sync.StateFile = filepath.Join(dir, "state.json")
 	cfg.Sync.DeleteRemoved = true
@@ -120,6 +121,8 @@ func TestEngineFullSyncAndIncrementalSkip(t *testing.T) {
 
 	api := &fakeAPI{
 		catalog: grimmory.CatalogResult{
+			IsFullSnapshot: true,
+			NextSyncToken:  "sync-v1",
 			Books: []grimmory.RemoteBook{
 				{
 					ID:          "1",
